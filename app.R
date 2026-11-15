@@ -1028,12 +1028,73 @@ read_game_raw_results <- function(sheet_id, sheet_name = "Game Raw Results") {
 }
 
 update_game_raw_results <- function(existing_raw, set_raw, league_date, set_id) {
+  replaced_game_ids <- set_raw$`Game ID`
+
   bind_rows(
     existing_raw %>%
-      filter(!(as.Date(`League Date`) == as.Date(league_date) & `Set ID` == set_id)),
+      filter(!(
+        as.Date(`League Date`) == as.Date(league_date) &
+          `Set ID` == set_id &
+          `Game ID` %in% replaced_game_ids
+      )),
     set_raw
   ) %>%
     arrange(`League Date`, `Set ID`, Round, Court, `Game ID`)
+}
+
+compute_results_from_game_raw <- function(game_raw) {
+  counted_games <- game_raw %>%
+    filter(
+      `Counts in Standings`,
+      !is.na(`Team A Score`),
+      !is.na(`Team B Score`)
+    )
+
+  if (nrow(counted_games) == 0) {
+    return(tibble(
+      Rank = integer(),
+      Player = character(),
+      Wins = integer(),
+      Losses = integer(),
+      `Win %` = numeric(),
+      Total = numeric()
+    ))
+  }
+
+  team_rows <- bind_rows(
+    counted_games %>%
+      transmute(
+        player1 = `Team A Player 1`,
+        player2 = `Team A Player 2`,
+        win = as.integer(`Team A Score` > `Team B Score`),
+        loss = as.integer(`Team A Score` < `Team B Score`),
+        point_diff = `Team A Score` - `Team B Score`
+      ),
+    counted_games %>%
+      transmute(
+        player1 = `Team B Player 1`,
+        player2 = `Team B Player 2`,
+        win = as.integer(`Team B Score` > `Team A Score`),
+        loss = as.integer(`Team B Score` < `Team A Score`),
+        point_diff = `Team B Score` - `Team A Score`
+      )
+  )
+
+  bind_rows(
+    team_rows %>% transmute(Player = player1, win, loss, point_diff),
+    team_rows %>% transmute(Player = player2, win, loss, point_diff)
+  ) %>%
+    filter(!is.na(Player), nzchar(Player)) %>%
+    group_by(Player) %>%
+    summarise(
+      Wins = sum(win),
+      Losses = sum(loss),
+      `Win %` = if_else(Wins + Losses > 0, Wins / (Wins + Losses), 0),
+      Total = sum(point_diff),
+      .groups = "drop"
+    ) %>%
+    arrange(desc(Wins), desc(`Win %`), desc(Total), Player) %>%
+    mutate(Rank = row_number(), .before = Player)
 }
 
 compute_elo_ratings <- function(game_raw, initial_rating = 1500, k_factor = 32) {
@@ -2156,14 +2217,6 @@ server <- function(input, output, session) {
       set_id <- current_set_id() %||% format(Sys.time(), "%Y%m%d%H%M%S")
       gs_auth()
 
-      set_raw <- daily_set_results(tbl, league_date, set_id)
-      daily_raw <- update_daily_raw_results(
-        read_daily_raw_results(ss_id),
-        set_raw,
-        league_date,
-        set_id
-      )
-      daily_tbl <- compute_daily_results(daily_raw, league_date)
       game_set_raw <- game_results_for_history(
         export_games,
         export_scores,
@@ -2176,6 +2229,20 @@ server <- function(input, output, session) {
         league_date,
         set_id
       )
+      complete_set_tbl <- game_raw %>%
+        filter(
+          as.Date(`League Date`) == as.Date(league_date),
+          `Set ID` == set_id
+        ) %>%
+        compute_results_from_game_raw()
+      set_raw <- daily_set_results(complete_set_tbl, league_date, set_id)
+      daily_raw <- update_daily_raw_results(
+        read_daily_raw_results(ss_id),
+        set_raw,
+        league_date,
+        set_id
+      )
+      daily_tbl <- compute_daily_results(daily_raw, league_date)
       tabs <- if (include_season) list() else list("DDC Results" = daily_tbl)
 
       if (!include_season && format_mode_value(input$format_mode) == "group_final" && group_final_type(players_vec()) == "two_group") {
