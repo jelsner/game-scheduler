@@ -23,16 +23,6 @@ if (file.exists(".Renviron")) {
 
 # ---------- Helpers ------------------------------------------------------------
 
-google_service_account_email <- function() {
-  sa <- Sys.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "")
-  if (!nzchar(sa)) sa <- "secrets/game-scheduler-service-account.json"
-  if (file.exists(sa)) {
-    email <- tryCatch(jsonlite::fromJSON(sa)$client_email, error = function(e) NULL)
-    if (!is.null(email) && nzchar(email)) return(email)
-  }
-  "ddc-scheduler@game-scheduler-501709.iam.gserviceaccount.com"
-}
-
 short_player_name <- function(name) {
   purrr::map_chr(name, function(x) {
     parts <- str_split(str_squish(x), "\\s+")[[1]]
@@ -896,7 +886,7 @@ extract_sheet_id <- function(url_or_id) {
   if (is.null(url_or_id) || !nzchar(trimws(url_or_id))) {
     env_id <- Sys.getenv("GOOGLE_SHEET_ID", "")
     if (nzchar(env_id)) return(env_id)
-    stop("Enter a Google Sheet URL, or set GOOGLE_SHEET_ID in your environment.")
+    stop("The default Google Sheet is not configured. Set GOOGLE_SHEET_ID in the app environment.")
   }
 
   x <- trimws(url_or_id)
@@ -909,11 +899,6 @@ extract_sheet_id <- function(url_or_id) {
   if (!is.na(id)) return(id)
 
   stop("Could not parse a Google Sheet ID from that URL.")
-}
-
-google_sheet_url <- function(url_or_id) {
-  sheet_id <- extract_sheet_id(url_or_id)
-  paste0("https://docs.google.com/spreadsheets/d/", sheet_id, "/edit")
 }
 
 format_mode_value <- function(mode) {
@@ -1506,11 +1491,9 @@ ui <- fluidPage(
   tags$head(tags$style(HTML("
     .small-input input { max-width: 90px; }
     .score-box { display: inline-block; margin-right: 8px; }
+    .push-game-result { margin-top: 24px; }
     .round-header { background:#f6f6f6; padding:6px 10px; margin-top:10px; border-radius:6px; }
     .bye-line { font-style: italic; margin-left:0; margin-top:4px; }
-    .btn-muted-red { background:#b85c5c; border-color:#a24f4f; color:#fff; }
-    .btn-muted-red:hover, .btn-muted-red:focus { background:#a24f4f; border-color:#8f4545; color:#fff; }
-    .btn-muted-red[disabled] { background:#c98a8a; border-color:#bb7777; color:#fff; opacity:0.65; }
   "))),
   # JS: heartbeat + LocalStorage save/restore
   tags$script(HTML("
@@ -1526,6 +1509,13 @@ ui <- fluidPage(
     Shiny.addCustomMessageHandler('requestState', function(x){
       var raw = localStorage.getItem('ddc_sched_state_v2');
       Shiny.setInputValue('saved_state', raw || null, {priority:'event'});
+    });
+
+    $(document).on('click', '.push-game-result', function(){
+      Shiny.setInputValue('push_game_result', {
+        game_id: Number($(this).data('game-id')),
+        nonce: Math.random()
+      }, {priority:'event'});
     });
   ")),
   titlePanel("DDC / Escape!! - Ranked Pairings & Scores (4-19 players)"),
@@ -1554,43 +1544,16 @@ ui <- fluidPage(
       uiOutput("finals_controls"),
       br(), br(),
       hr(),
-      h4("Scorekeeper"),
-      passwordInput("admin_password", "Admin password"),
-      actionButton("unlock_admin", "Unlock scorekeeping", class = "btn-warning"),
-      uiOutput("admin_status"),
       uiOutput("manual_game_button_ui"),
       hr(),
       h4("Results"),
       dateInput("league_date", "League date", value = Sys.Date()),
-      uiOutput("check_results_ui"),
-      actionButton("push_sheets", "Push Results", class = "btn-success"),
-      actionButton("finalize_day", "Finalize Day", class = "btn-primary"),
-      helpText(
-        tags$strong("To push to your own Google Sheet:"),
-        tags$ol(
-          tags$li("Create a sheet and paste its URL above."),
-          tags$li(
-            "Share the sheet with ",
-            tags$code(google_service_account_email()),
-            " as Editor (you can uncheck \"Notify people\")."
-          ),
-          tags$li("Click ", tags$strong("Push Results"), " during play to update daily results and game history."),
-          tags$li("Click ", tags$strong("Finalize Day"), " after the final scores are complete to update player ratings and season standings.")
-        )
+      div(
+        style = "display:flex; gap:8px; align-items:center;",
+        actionButton("finalize_day", "Finalize Day", class = "btn-primary"),
+        actionButton("cancel_results", "Cancel Results", class = "btn-danger")
       ),
-      textInput(
-        "sheet_url",
-        "Sheet URL or ID",
-        placeholder = "https://docs.google.com/spreadsheets/d/...",
-        width = "100%"
-      ),
-      helpText(
-        "Leave the URL blank to use the default sheet. ",
-        "Each push updates ", tags$strong("DDC Results"), ", ", tags$strong("Daily Raw Results"),
-        ", and ", tags$strong("Game Raw Results"), ". Finalizing also updates ",
-        tags$strong("Player Ratings"), ", ",
-        tags$strong("Season Raw Results"), ", and ", tags$strong("Season Standings"), "."
-      ),
+      br(),
       verbatimTextOutput("sheet_push_status")
     ),
     mainPanel(
@@ -1611,70 +1574,16 @@ ui <- fluidPage(
 server <- function(input, output, session) {
   session$allowReconnect(TRUE)  # allow automatic reconnect
   schedule_version <- reactiveVal(0)
-  admin_unlocked <- reactiveVal(FALSE)
   finals_schedule_value <- reactiveVal(NULL)
   manual_games <- reactiveVal(empty_manual_games())
   manual_game_active <- reactiveVal(FALSE)
   current_set_id <- reactiveVal(NULL)
   contested_matchups <- reactiveVal(empty_contested_matchups())
-
-  observe({
-    controls <- c("push_sheets", "finalize_day")
-    purrr::walk(controls, ~ {
-      if (admin_unlocked()) shinyjs::enable(.x) else shinyjs::disable(.x)
-    })
-  })
-
-  observeEvent(input$unlock_admin, {
-    expected <- Sys.getenv("SCOREKEEPER_PASSWORD", "")
-    if (!nzchar(expected)) {
-      showNotification("SCOREKEEPER_PASSWORD is not configured.", type = "error", duration = 8)
-      return()
-    }
-
-    if (identical(input$admin_password, expected)) {
-      admin_unlocked(TRUE)
-      shinyjs::disable("admin_password")
-      shinyjs::disable("unlock_admin")
-      showNotification("Scorekeeping unlocked.", type = "message", duration = 5)
-    } else {
-      showNotification("Incorrect admin password.", type = "error", duration = 5)
-    }
-  }, ignoreInit = TRUE)
-
-  output$admin_status <- renderUI({
-    if (admin_unlocked()) {
-      tags$p(class = "text-success", tags$strong("Scorekeeping unlocked."))
-    } else {
-      tags$p(class = "text-muted", "Schedule setup is open. Scorekeeping is locked.")
-    }
-  })
-
-  output$check_results_ui <- renderUI({
-    sheet_url <- tryCatch(google_sheet_url(input$sheet_url), error = function(e) NULL)
-    if (is.null(sheet_url)) {
-      return(tagList(
-        tags$button("Check Results", class = "btn btn-muted-red", disabled = NA),
-        helpText("Configure a Google Sheet to share results.")
-      ))
-    }
-
-    tagList(
-      tags$a(
-        "Check Results",
-        href = sheet_url,
-        target = "_blank",
-        rel = "noopener noreferrer",
-        class = "btn btn-muted-red",
-        role = "button"
-      ),
-      helpText("Opens the shared results sheet in a separate browser tab.")
-    )
-  })
+  cancel_date <- reactiveVal(NULL)
 
   observeEvent(input$load_standings_players, {
     result <- tryCatch({
-      ss_id <- extract_sheet_id(input$sheet_url)
+      ss_id <- extract_sheet_id(NULL)
       gs_auth()
       players <- read_players_from_season_standings(ss_id)
       updateTextAreaInput(session, "players_raw", value = paste(players, collapse = "\n"))
@@ -1780,7 +1689,7 @@ server <- function(input, output, session) {
   })
 
   output$finals_controls <- renderUI({
-    if (!admin_unlocked() || format_mode_value(input$format_mode) != "group_final") return(NULL)
+    if (format_mode_value(input$format_mode) != "group_final") return(NULL)
     if (is.null(prelim_schedule())) return(NULL)
     if (!games_complete(prelim_scores_tbl())) {
       return(tags$p(class = "text-muted", "Finish preliminary scores before generating finals."))
@@ -1799,7 +1708,6 @@ server <- function(input, output, session) {
   })
 
   observeEvent(input$generate_finals, {
-    req(admin_unlocked())
     req(format_mode_value(input$format_mode) == "group_final")
     req(games_complete(prelim_scores_tbl()))
     req(length(unresolved_shootout_labels(prelim_shootout_groups(), input)) == 0)
@@ -1829,7 +1737,7 @@ server <- function(input, output, session) {
   }, ignoreInit = TRUE)
 
   output$manual_game_button_ui <- renderUI({
-    if (!admin_unlocked() || is.null(prelim_schedule())) return(NULL)
+    if (is.null(prelim_schedule())) return(NULL)
 
     tagList(
       br(),
@@ -1838,13 +1746,12 @@ server <- function(input, output, session) {
   })
 
   observeEvent(input$open_manual_game, {
-    req(admin_unlocked())
     req(prelim_schedule())
     manual_game_active(TRUE)
   }, ignoreInit = TRUE)
 
   output$manual_game_ui <- renderUI({
-    if (!admin_unlocked() || is.null(prelim_schedule())) return(NULL)
+    if (is.null(prelim_schedule())) return(NULL)
     player_choices <- players_vec()
     input_enabled <- isTRUE(manual_game_active())
     maybe_disabled <- function(input_control) {
@@ -1865,7 +1772,6 @@ server <- function(input, output, session) {
   })
 
   observeEvent(input$add_manual_game, {
-    req(admin_unlocked())
     req(schedule())
     req(manual_game_active())
 
@@ -1942,14 +1848,13 @@ server <- function(input, output, session) {
       if (is.null(value)) NA else value
     }
     score_input <- function(prefix, gid) {
-      input_control <- numericInput(
+      numericInput(
         score_input_id(prefix, gid, schedule_version()),
         prefix,
         value = score_value(prefix, gid),
         min = 0,
         step = 1
       )
-      if (admin_unlocked()) input_control else shinyjs::disabled(input_control)
     }
 
     sections <- sch %>%
@@ -1979,24 +1884,22 @@ server <- function(input, output, session) {
 
         for (i in seq_len(nrow(sub))) {
           gid <- sub$game_id[i]
-          score_column <- if (admin_unlocked()) {
-            column(
-              5,
-              div(class = "score-box small-input",
-                  score_input("A", gid)
-              ),
-              div(class = "score-box small-input",
-                  score_input("B", gid)
-              )
+          score_column <- column(
+            6,
+            div(class = "score-box small-input", score_input("A", gid)),
+            div(class = "score-box small-input", score_input("B", gid)),
+            tags$button(
+              type = "button",
+              class = "btn btn-success btn-sm push-game-result",
+              `data-game-id` = gid,
+              "Push Result"
             )
-          } else {
-            NULL
-          }
+          )
 
           elems <- append(elems, list(
             fluidRow(
               column(
-                if (admin_unlocked()) 7 else 12,
+                6,
                 strong(sprintf("Game %d (Court %d):", gid, sub$court[i])),
                 div(sprintf("Team A: %s", sub$teamA_display[i])),
                 div(sprintf("Team B: %s", sub$teamB_display[i])),
@@ -2077,7 +1980,6 @@ server <- function(input, output, session) {
   })
 
   output$shootout_resolution_ui <- renderUI({
-    if (!admin_unlocked()) return(NULL)
     groups <- current_shootout_groups()
     if (length(groups) == 0) return(NULL)
 
@@ -2186,140 +2088,230 @@ server <- function(input, output, session) {
 
   sheet_push_status <- reactiveVal("")
 
-  build_result_tabs <- function(include_season = FALSE) {
-      shootout_groups <- current_shootout_groups()
-      unresolved <- unresolved_shootout_labels(shootout_groups, input)
-      if (length(unresolved) > 0) {
-        stop(
-          paste0(
-            "Resolve the shootout before pushing: ",
-            paste(unresolved, collapse = "; ")
-          ),
-          call. = FALSE
-        )
-      }
+  push_one_game <- function(game_id) {
+    req(schedule())
+    game <- schedule()$games %>% filter(.data$game_id == .env$game_id)
+    if (nrow(game) != 1) {
+      stop("Could not identify the selected game.", call. = FALSE)
+    }
 
-      export_scores <- played_scores(scores_tbl())
-      export_games <- played_games(schedule()$games, scores_tbl())
-      if (nrow(export_games) == 0) {
-        stop("Enter at least one real score before pushing results.", call. = FALSE)
-      }
+    game_scores <- scores_for_games(game, input, schedule_version())
+    if (any(is.na(game_scores$scoreA), is.na(game_scores$scoreB))) {
+      stop("Enter both scores before pushing this game.", call. = FALSE)
+    }
+    if (game_scores$scoreA == 0 && game_scores$scoreB == 0) {
+      stop("Enter a real score before pushing this game.", call. = FALSE)
+    }
 
-      tbl <- compute_player_results(
-        players_in_games(export_games, players_vec()),
-        export_games,
-        export_scores
-      )
-      tbl <- apply_shootout_resolutions(tbl, shootout_groups, input)
-      req(nrow(tbl) > 0)
-      ss_id <- extract_sheet_id(input$sheet_url)
-      league_date <- input$league_date %||% Sys.Date()
-      set_id <- current_set_id() %||% format(Sys.time(), "%Y%m%d%H%M%S")
-      gs_auth()
+    ss_id <- extract_sheet_id(NULL)
+    league_date <- input$league_date %||% Sys.Date()
+    set_id <- current_set_id() %||% format(Sys.time(), "%Y%m%d%H%M%S")
+    gs_auth()
 
-      game_set_raw <- game_results_for_history(
-        export_games,
-        export_scores,
-        league_date,
-        set_id
-      )
-      game_raw <- update_game_raw_results(
-        read_game_raw_results(ss_id),
-        game_set_raw,
-        league_date,
-        set_id
-      )
-      complete_set_tbl <- game_raw %>%
-        filter(
-          as.Date(`League Date`) == as.Date(league_date),
-          `Set ID` == set_id
-        ) %>%
-        compute_results_from_game_raw()
-      set_raw <- daily_set_results(complete_set_tbl, league_date, set_id)
-      daily_raw <- update_daily_raw_results(
-        read_daily_raw_results(ss_id),
-        set_raw,
-        league_date,
-        set_id
-      )
-      daily_tbl <- compute_daily_results(daily_raw, league_date)
-      tabs <- if (include_season) list() else list("DDC Results" = daily_tbl)
-
-      if (!include_season && format_mode_value(input$format_mode) == "group_final" && group_final_type(players_vec()) == "two_group") {
-        prelim_groups <- prelim_shootout_groups()
-        prelim_unresolved <- unresolved_shootout_labels(prelim_groups, input)
-        if (length(prelim_unresolved) > 0) {
-          stop(
-            paste0(
-              "Resolve the preliminary shootout before pushing: ",
-              paste(prelim_unresolved, collapse = "; ")
-            ),
-            call. = FALSE
-          )
-        }
-
-        prelim_tbl <- apply_shootout_resolutions(resolved_preliminary_results(), prelim_groups, input)
-        tabs[["Prelim Results"]] <- prelim_tbl
-      }
-
-      if (!include_season) {
-        tabs[["Daily Raw Results"]] <- daily_raw
-        tabs[["Game Raw Results"]] <- game_raw
-      }
-
-      if (include_season) {
-        if (format_mode_value(input$format_mode) == "group_final" && is.null(finals_schedule_value())) {
-          stop("Generate finals before finalizing a grouped day.", call. = FALSE)
-        }
-        season_raw <- update_season_raw_results(
-          read_season_raw_results(ss_id),
-          daily_results_for_season(daily_tbl, league_date),
-          league_date
-        )
-        tabs[["Daily Raw Results"]] <- daily_raw
-        tabs[["Game Raw Results"]] <- game_raw
-        tabs[["Player Ratings"]] <- compute_elo_ratings(game_raw)
-        tabs[["Season Raw Results"]] <- season_raw
-        tabs[["Season Standings"]] <- compute_season_standings(season_raw)
-      }
-
-      list(
-        sheet_id = ss_id,
-        tabs = tabs,
-        played_matchups = contested_matchups_from_games(export_games, league_date)
-      )
-  }
-
-  push_tabs <- function(include_season = FALSE) {
-    built <- build_result_tabs(include_season = include_season)
-    format_sheets <- character(0)
-    sheet_url <- push_result_tabs_to_sheet(
-      built$tabs,
-      built$sheet_id,
-      format_sheets = format_sheets
+    game_set_raw <- game_results_for_history(
+      game,
+      game_scores,
+      league_date,
+      set_id
     )
+    game_raw <- update_game_raw_results(
+      read_game_raw_results(ss_id),
+      game_set_raw,
+      league_date,
+      set_id
+    )
+    complete_set_tbl <- game_raw %>%
+      filter(
+        as.Date(`League Date`) == as.Date(league_date),
+        `Set ID` == set_id
+      ) %>%
+      compute_results_from_game_raw()
+    set_raw <- daily_set_results(complete_set_tbl, league_date, set_id)
+    daily_raw <- update_daily_raw_results(
+      read_daily_raw_results(ss_id),
+      set_raw,
+      league_date,
+      set_id
+    )
+    daily_tbl <- compute_daily_results(daily_raw, league_date)
+    sheet_url <- push_result_tabs_to_sheet(
+      list(
+        "DDC Results" = daily_tbl,
+        "Daily Raw Results" = daily_raw,
+        "Game Raw Results" = game_raw
+      ),
+      ss_id,
+      format_sheets = character(0)
+    )
+
     contested_matchups(
-      bind_rows(contested_matchups(), built$played_matchups) %>%
+      bind_rows(
+        contested_matchups(),
+        contested_matchups_from_games(game, league_date)
+      ) %>%
         distinct()
     )
-    if (include_season) {
-      paste0("Day finalized; game history, player ratings, and season standings updated.\n", sheet_url)
-    } else {
-      paste0("Results and game history pushed successfully.\n", sheet_url)
-    }
+
+    paste0("Game ", game_id, " recorded successfully.\n", sheet_url)
   }
 
-  observeEvent(input$push_sheets, {
-    req(admin_unlocked())
-    sheet_push_status("Pushing results...")
+  observeEvent(input$push_game_result, {
+    game_id <- suppressWarnings(as.integer(input$push_game_result$game_id))
+    if (is.na(game_id)) return()
+
+    sheet_push_status(paste0("Pushing game ", game_id, "..."))
     result <- tryCatch({
-      list(ok = TRUE, msg = push_tabs(include_season = FALSE))
+      list(ok = TRUE, msg = push_one_game(game_id))
     }, error = function(e) {
       list(ok = FALSE, msg = paste0("Push failed: ", conditionMessage(e)))
     })
 
     if (result$ok) {
-      showNotification("Results and game history pushed to Google Sheet.", type = "message", duration = 5)
+      showNotification(
+        paste0("Game ", game_id, " recorded in Google Sheets."),
+        type = "message",
+        duration = 5
+      )
+    } else {
+      showNotification(result$msg, type = "error", duration = 8)
+    }
+    sheet_push_status(result$msg)
+  }, ignoreInit = TRUE)
+
+  finalize_day <- function() {
+    ss_id <- extract_sheet_id(NULL)
+    league_date <- input$league_date %||% Sys.Date()
+    gs_auth()
+
+    game_raw <- read_game_raw_results(ss_id)
+    day_games <- game_raw %>%
+      filter(as.Date(`League Date`) == as.Date(league_date))
+    if (nrow(day_games) == 0) {
+      stop("Push at least one game result before finalizing the day.", call. = FALSE)
+    }
+
+    day_set_raw <- purrr::imap_dfr(
+      split(day_games, day_games$`Set ID`),
+      function(set_games, set_id) {
+        daily_set_results(
+          compute_results_from_game_raw(set_games),
+          league_date,
+          set_id
+        )
+      }
+    )
+    daily_raw <- bind_rows(
+      read_daily_raw_results(ss_id) %>%
+        filter(as.Date(`League Date`) != as.Date(league_date)),
+      day_set_raw
+    ) %>%
+      arrange(`League Date`, `Set ID`, Player)
+    daily_tbl <- compute_daily_results(daily_raw, league_date)
+    season_raw <- update_season_raw_results(
+      read_season_raw_results(ss_id),
+      daily_results_for_season(daily_tbl, league_date),
+      league_date
+    )
+    sheet_url <- push_result_tabs_to_sheet(
+      list(
+        "DDC Results" = daily_tbl,
+        "Daily Raw Results" = daily_raw,
+        "Game Raw Results" = game_raw,
+        "Player Ratings" = compute_elo_ratings(game_raw),
+        "Season Raw Results" = season_raw,
+        "Season Standings" = compute_season_standings(season_raw)
+      ),
+      ss_id,
+      format_sheets = character(0)
+    )
+    paste0(
+      "Day finalized from ", nrow(day_games),
+      " recorded games; player ratings and season standings updated.\n",
+      sheet_url
+    )
+  }
+
+  cancel_day_results <- function(league_date) {
+    ss_id <- extract_sheet_id(NULL)
+    gs_auth()
+
+    existing_games <- read_game_raw_results(ss_id)
+    existing_daily <- read_daily_raw_results(ss_id)
+    existing_season <- read_season_raw_results(ss_id)
+    removed_games <- existing_games %>%
+      filter(as.Date(`League Date`) == as.Date(league_date))
+    removed_daily <- existing_daily %>%
+      filter(as.Date(`League Date`) == as.Date(league_date))
+    removed_season <- existing_season %>%
+      filter(as.Date(`League Date`) == as.Date(league_date))
+    if (nrow(removed_games) == 0 && nrow(removed_daily) == 0 && nrow(removed_season) == 0) {
+      stop("There are no recorded results for the selected date.", call. = FALSE)
+    }
+
+    game_raw <- existing_games %>%
+      filter(as.Date(`League Date`) != as.Date(league_date))
+    daily_raw <- existing_daily %>%
+      filter(as.Date(`League Date`) != as.Date(league_date))
+    season_raw <- existing_season %>%
+      filter(as.Date(`League Date`) != as.Date(league_date))
+    daily_tbl <- compute_daily_results(daily_raw, league_date)
+    sheet_url <- push_result_tabs_to_sheet(
+      list(
+        "DDC Results" = daily_tbl,
+        "Daily Raw Results" = daily_raw,
+        "Game Raw Results" = game_raw,
+        "Player Ratings" = compute_elo_ratings(game_raw),
+        "Season Raw Results" = season_raw,
+        "Season Standings" = compute_season_standings(season_raw)
+      ),
+      ss_id,
+      format_sheets = character(0)
+    )
+    contested_matchups(
+      contested_matchups() %>%
+        filter(as.Date(`League Date`) != as.Date(league_date))
+    )
+
+    paste0(
+      "Canceled ", nrow(removed_games), " recorded games for ",
+      format(as.Date(league_date), "%B %d, %Y"), ".\n",
+      sheet_url
+    )
+  }
+
+  observeEvent(input$cancel_results, {
+    cancel_date(input$league_date %||% Sys.Date())
+    showModal(modalDialog(
+      title = "Cancel Results",
+      tags$strong("Are you sure?"),
+      tags$p(
+        paste0(
+          "This will remove all recorded results for ",
+          format(as.Date(cancel_date()), "%B %d, %Y"),
+          " and recalculate the season standings."
+        )
+      ),
+      footer = tagList(
+        modalButton("Keep Results"),
+        actionButton("confirm_cancel_results", "Cancel Results", class = "btn-danger")
+      ),
+      easyClose = FALSE
+    ))
+  }, ignoreInit = TRUE)
+
+  observeEvent(input$confirm_cancel_results, {
+    league_date <- cancel_date()
+    req(league_date)
+    removeModal()
+    sheet_push_status("Canceling results and recalculating season standings...")
+    result <- tryCatch({
+      list(ok = TRUE, msg = cancel_day_results(league_date))
+    }, error = function(e) {
+      list(ok = FALSE, msg = paste0("Cancel failed: ", conditionMessage(e)))
+    })
+
+    if (result$ok) {
+      showNotification("Results canceled and season standings updated.", type = "message", duration = 5)
     } else {
       showNotification(result$msg, type = "error", duration = 8)
     }
@@ -2327,10 +2319,9 @@ server <- function(input, output, session) {
   }, ignoreInit = TRUE)
 
   observeEvent(input$finalize_day, {
-    req(admin_unlocked())
     sheet_push_status("Finalizing day and updating season standings...")
     result <- tryCatch({
-      list(ok = TRUE, msg = push_tabs(include_season = TRUE))
+      list(ok = TRUE, msg = finalize_day())
     }, error = function(e) {
       list(ok = FALSE, msg = paste0("Finalize failed: ", conditionMessage(e)))
     })
