@@ -1,6 +1,6 @@
 # app.R
 # DDC / Escape!! ranked pairings + scoring (4-19 players)
-# Field-proofed: autosave to LocalStorage, autoreconnect, heartbeat keep-alive,
+# Field-proofed: browser tab autosave, autoreconnect, heartbeat keep-alive,
 # round-based per-player differentials, two-court rounds collapsed by round.
 
 library(shiny)
@@ -425,19 +425,6 @@ make_four_group_prelim_schedule <- function(players) {
 
 score_input_id <- function(prefix, gid, version) {
   paste0(prefix, "_", version, "_", gid)
-}
-
-scores_for_games <- function(games, input, version) {
-  pull_val <- function(id) {
-    v <- input[[id]]
-    if (is.null(v)) NA_real_ else as.numeric(v)
-  }
-
-  tibble(
-    game_id = games$game_id,
-    scoreA = sapply(games$game_id, function(gid) pull_val(score_input_id("A", gid, version))),
-    scoreB = sapply(games$game_id, function(gid) pull_val(score_input_id("B", gid, version)))
-  )
 }
 
 games_complete <- function(scores_tbl) {
@@ -1495,19 +1482,23 @@ ui <- fluidPage(
     .round-header { background:#f6f6f6; padding:6px 10px; margin-top:10px; border-radius:6px; }
     .bye-line { font-style: italic; margin-left:0; margin-top:4px; }
   "))),
-  # JS: heartbeat + LocalStorage save/restore
+  # Keep the active schedule in this browser tab across Shiny sessions.
   tags$script(HTML("
     // Keep-alive: ping server every 25s
     setInterval(function(){ Shiny.setInputValue('keepalive', Math.random(), {priority:'event'}); }, 25000);
 
     // Save state sent from server
     Shiny.addCustomMessageHandler('saveState', function(state){
-      try { localStorage.setItem('ddc_sched_state_v2', JSON.stringify(state)); } catch(e) {}
+      try { sessionStorage.setItem('ddc_sched_state_v3', state); } catch(e) {}
     });
 
     // Server asks for saved state
     Shiny.addCustomMessageHandler('requestState', function(x){
-      var raw = localStorage.getItem('ddc_sched_state_v2');
+      var raw = null;
+      try {
+        raw = sessionStorage.getItem('ddc_sched_state_v3') ||
+          localStorage.getItem('ddc_sched_state_v2');
+      } catch(e) {}
       Shiny.setInputValue('saved_state', raw || null, {priority:'event'});
     });
 
@@ -1572,8 +1563,10 @@ ui <- fluidPage(
 # ---------- SERVER ------------------------------------------------------------
 
 server <- function(input, output, session) {
-  session$allowReconnect(TRUE)  # allow automatic reconnect
+  session$allowReconnect("force")
   schedule_version <- reactiveVal(0)
+  prelim_schedule <- reactiveVal(NULL)
+  restored_scores <- reactiveVal(NULL)
   finals_schedule_value <- reactiveVal(NULL)
   manual_games <- reactiveVal(empty_manual_games())
   manual_game_active <- reactiveVal(FALSE)
@@ -1609,18 +1602,20 @@ server <- function(input, output, session) {
   })
 
   observeEvent(input$make_schedule, {
-    schedule_version(schedule_version() + 1)
-    finals_schedule_value(NULL)
-    manual_games(empty_manual_games())
-    manual_game_active(FALSE)
-    current_set_id(format(Sys.time(), "%Y%m%d%H%M%S"))
-  }, ignoreInit = TRUE, priority = 100)
-  
-  prelim_schedule <- eventReactive(input$make_schedule, {
+    tryCatch(generate_schedule(), validation = function(e) {
+      showNotification(conditionMessage(e), type = "error")
+    })
+  }, ignoreInit = TRUE)
+
+  generate_schedule <- function() {
+    if (!isTruthy(input$players_raw)) {
+      showNotification("Enter at least 4 players before generating a schedule.", type = "error")
+      return()
+    }
     players <- players_vec()
     mode <- format_mode_value(input$format_mode)
 
-    if (mode == "group_final") {
+    next_schedule <- if (mode == "group_final") {
       shiny::validate(shiny::need(length(players) >= 8, "Groups + Final requires at least 8 players."))
       shiny::validate(shiny::need(length(players) <= 19, "Groups + Final supports up to 19 players."))
       if (group_final_type(players) == "four_group") {
@@ -1634,11 +1629,19 @@ server <- function(input, output, session) {
       shiny::validate(shiny::need(length(players) <= 12, "MoC supports 4-12 players. Use Groups + Finals for 13-19 players."))
       add_schedule_context(make_schedule(players), phase = "Main", group = "All")
     }
-  }, ignoreInit = TRUE)
+
+    schedule_version(schedule_version() + 1L)
+    restored_scores(NULL)
+    finals_schedule_value(NULL)
+    manual_games(empty_manual_games())
+    manual_game_active(FALSE)
+    current_set_id(sprintf("%s-%09d", format(Sys.time(), "%Y%m%d%H%M%S"), sample.int(1e9, 1) - 1L))
+    prelim_schedule(next_schedule)
+  }
 
   prelim_scores_tbl <- reactive({
     req(prelim_schedule())
-    scores_for_games(prelim_schedule()$games, input, schedule_version())
+    read_scores(prelim_schedule()$games)
   })
 
   preliminary_results <- reactive({
@@ -1682,10 +1685,25 @@ server <- function(input, output, session) {
     )
   })
 
-  # Collect scores directly from inputs (updates instantly as you type)
+  score_value <- function(prefix, gid) {
+    value <- input[[score_input_id(prefix, gid, schedule_version())]]
+    if (!is.null(value)) return(as.numeric(value))
+    saved <- restored_scores()
+    if (is.null(saved)) return(NA_real_)
+    saved[[paste0("score", prefix)]][match(gid, saved$game_id)]
+  }
+
+  read_scores <- function(games) {
+    tibble(
+      game_id = games$game_id,
+      scoreA = vapply(games$game_id, function(id) score_value("A", id), numeric(1)),
+      scoreB = vapply(games$game_id, function(id) score_value("B", id), numeric(1))
+    )
+  }
+
   scores_tbl <- reactive({
     req(schedule())
-    scores_for_games(schedule()$games, input, schedule_version())
+    read_scores(schedule()$games)
   })
 
   output$finals_controls <- renderUI({
@@ -1801,15 +1819,20 @@ server <- function(input, output, session) {
     manual_game_active(FALSE)
   }, ignoreInit = TRUE)
   
-  # AUTO-SAVE state to LocalStorage whenever players/scores/schedule change
   observe({
-    if (is.null(schedule())) return()
+    req(prelim_schedule())
     st <- list(
       players_raw = if (!is.null(input$players_raw)) input$players_raw else "",
       format_mode = input$format_mode %||% "single",
-      scores = scores_tbl() |> as.list()  # list of columns: game_id, scoreA, scoreB
+      league_date = as.character(input$league_date %||% Sys.Date()),
+      set_id = current_set_id(),
+      schedule_version = schedule_version(),
+      prelim = prelim_schedule(),
+      finals = finals_schedule_value(),
+      manual = manual_games(),
+      scores = scores_tbl()
     )
-    session$sendCustomMessage("saveState", st)
+    session$sendCustomMessage("saveState", jsonlite::toJSON(st, auto_unbox = TRUE, na = "null"))
   })
   
   # On connect / refresh: ask browser for saved state
@@ -1817,8 +1840,8 @@ server <- function(input, output, session) {
     session$sendCustomMessage("requestState", TRUE)
   })
   
-  # When saved state arrives, restore players and (after schedule) the scores
   observeEvent(input$saved_state, {
+    if (!is.null(prelim_schedule())) return()
     if (is.null(input$saved_state) || !nzchar(input$saved_state)) return()
     dat <- tryCatch(jsonlite::fromJSON(input$saved_state), error=function(e) NULL)
     if (is.null(dat)) return()
@@ -1834,7 +1857,20 @@ server <- function(input, output, session) {
       updateRadioButtons(session, "format_mode", selected = restored_mode)
     }
     
-    # Keep restored players/format only. Scores start blank on each generated schedule.
+    if (!is.character(dat$set_id) || length(dat$set_id) != 1L ||
+        !is.data.frame(dat$prelim$games) || !is.data.frame(dat$scores)) return()
+
+    if (!is.null(dat$league_date)) {
+      freezeReactiveValue(input, "league_date")
+      updateDateInput(session, "league_date", value = dat$league_date)
+    }
+    # Use fresh input IDs so reconnect cannot replay stale score bindings.
+    schedule_version(dat$schedule_version + 1L)
+    current_set_id(dat$set_id)
+    restored_scores(dat$scores)
+    finals_schedule_value(dat$finals)
+    if (is.data.frame(dat$manual)) manual_games(dat$manual)
+    prelim_schedule(dat$prelim)
   }, ignoreInit = FALSE)
   
   # Build the schedule UI (with byes under Team B)
@@ -1843,15 +1879,11 @@ server <- function(input, output, session) {
     sch  <- schedule()$games
     byes <- schedule()$byes  # tibble(round, byes) or NULL
     elems <- list()
-    score_value <- function(prefix, gid) {
-      value <- isolate(input[[score_input_id(prefix, gid, schedule_version())]])
-      if (is.null(value)) NA else value
-    }
     score_input <- function(prefix, gid) {
       numericInput(
         score_input_id(prefix, gid, schedule_version()),
         prefix,
-        value = score_value(prefix, gid),
+        value = isolate(score_value(prefix, gid)),
         min = 0,
         step = 1
       )
@@ -2095,7 +2127,7 @@ server <- function(input, output, session) {
       stop("Could not identify the selected game.", call. = FALSE)
     }
 
-    game_scores <- scores_for_games(game, input, schedule_version())
+    game_scores <- read_scores(game)
     if (any(is.na(game_scores$scoreA), is.na(game_scores$scoreB))) {
       stop("Enter both scores before pushing this game.", call. = FALSE)
     }
